@@ -32,6 +32,7 @@ const route = useRoute()
 const username = ref('chef_hot')
 const password = ref('123456')
 const quick = [
+  { u: 'host', label: '领位员 林引' },
   { u: 'chef_hot', label: '热菜工位厨师' },
   { u: 'chef_stm', label: '蒸炖工位厨师' },
   { u: 'chef_cld', label: '冷菜工位厨师' },

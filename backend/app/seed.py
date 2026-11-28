@@ -4,7 +4,13 @@ from sqlalchemy import select
 
 from .clock import get_now
 from .database import session_scope
-from .models import Dish, Staff
+from .models import (
+    DiningTable,
+    Dish,
+    LayoutConfig,
+    Staff,
+    TableAdjacency,
+)
 
 DISHES = [
     {
@@ -77,7 +83,25 @@ STAFF = [
     ("runner_a", "123456", "阮传", "runner", None),
     ("runner_b", "123456", "饶达", "runner", None),
     ("manager", "123456", "管掌柜", "manager", None),
+    ("host", "123456", "林引", "host", None),
 ]
+
+# 虚构平面图：桌号、座位数、分区、坐标、清理时长（秒）——均为门店批准值
+LAYOUT_TABLES = [
+    ("T1", 2, "大厅", 0, 0, 180),
+    ("T2", 2, "大厅", 1, 0, 180),
+    ("T3", 4, "大厅", 3, 0, 180),
+    ("T4", 2, "大厅", 4, 0, 180),
+]
+
+# 门店批准的相邻可拼接关系：(桌A, 桌B, 拼接准备秒数)
+LAYOUT_ADJACENCIES = [
+    ("T1", "T2", 180),
+]
+
+# 门店批准的全局参数：移桌时长 5 分钟、默认清理时长 3 分钟
+LAYOUT_MOVE_SECONDS = 300
+LAYOUT_CLEAN_SECONDS = 180
 
 
 def seed():
@@ -110,4 +134,30 @@ def seed():
                         station=station,
                     )
                 )
+        # 虚构平面图与门店批准参数
+        tables = {t.code: t for t in db.scalars(select(DiningTable)).all()}
+        for code, seats, zone, x, y, clean_s in LAYOUT_TABLES:
+            if code not in tables:
+                t = DiningTable(
+                    code=code, seats=seats, zone=zone, pos_x=x, pos_y=y,
+                    clean_seconds=clean_s, status="free",
+                )
+                db.add(t)
+                db.flush()
+                tables[code] = t
+        existing_adj = {
+            (a.table_a_id, a.table_b_id)
+            for a in db.scalars(select(TableAdjacency)).all()
+        }
+        for a_code, b_code, prep in LAYOUT_ADJACENCIES:
+            a, b = tables[a_code], tables[b_code]
+            key = (min(a.id, b.id), max(a.id, b.id))
+            if key not in existing_adj and (a.id, b.id) not in existing_adj:
+                db.add(TableAdjacency(table_a_id=a.id, table_b_id=b.id, prep_seconds=prep))
+        if db.get(LayoutConfig, 1) is None:
+            db.add(LayoutConfig(
+                id=1,
+                move_seconds=LAYOUT_MOVE_SECONDS,
+                default_clean_seconds=LAYOUT_CLEAN_SECONDS,
+            ))
         get_now(db)

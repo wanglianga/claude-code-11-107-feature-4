@@ -23,6 +23,7 @@
               <span class="k">规格</span><span>{{ i.spec_text }}</span>
               <span class="k">桌次行</span><span class="mono">L{{ i.line_no }}-{{ i.seq }}</span>
               <span class="k">工位</span><span>{{ stationText(i.station) }}</span>
+              <span class="k">送往</span><span><b>{{ i.current_address || '—' }}</b>（桌次当前位置）</span>
             </div>
             <button class="blue" style="width:100%;margin-top:8px" @click="handover([i.id])">我接手这一份</button>
           </div>
@@ -33,7 +34,8 @@
       <div class="card">
         <h3>我在传的份（接手后逐份确认到桌）<span class="pill-count">{{ board.my_serving.length }}</span></h3>
         <div class="grid" style="gap:10px">
-          <div v-for="i in board.my_serving" :key="i.id" class="item-card" style="border-left:4px solid var(--purple)">
+          <div v-for="i in board.my_serving" :key="i.id" class="item-card"
+               :style="i.address_changed ? 'border-left:4px solid var(--red)' : 'border-left:4px solid var(--purple)'">
             <div class="spread">
               <span class="code">{{ i.code }}</span>
               <span class="badge b-serving">我已接手 {{ fmt(i.handed_at) }}</span>
@@ -42,8 +44,14 @@
               <span class="k">菜品</span><span>{{ i.dish_name }}</span>
               <span class="k">规格</span><span>{{ i.spec_text }}</span>
               <span class="k">桌次行</span><span class="mono">L{{ i.line_no }}-{{ i.seq }}</span>
+              <span class="k">出餐单地址</span><span><b>{{ i.address_snapshot || '—' }}</b></span>
             </div>
-            <button class="green" style="width:100%;margin-top:8px" @click="serve([i.id])">确认这一份送到桌</button>
+            <div v-if="i.address_changed" class="addr-warn">
+              ⚠️ 桌次已移至 <b>{{ i.current_address }}</b>，出餐单地址 {{ i.address_snapshot }} 已过期，须重核新地址后送达
+            </div>
+            <button :class="i.address_changed ? 'red' : 'green'" style="width:100%;margin-top:8px" @click="serve([i.id])">
+              {{ i.address_changed ? `重核新地址 ${i.current_address} 并送达` : '确认这一份送到桌' }}
+            </button>
           </div>
           <p v-if="!board.my_serving.length" class="muted tiny">你还没有接手任何份</p>
         </div>
@@ -81,9 +89,32 @@ async function serve(ids) {
     if (r.rejected.length) window.$toast(r.rejected[0].reason)
     else window.$toast(`确认到桌 ${r.served.length} 份`)
     load()
-  } catch (e) { window.$toast(e.message, 'err') }
+  } catch (e) {
+    // 旧地址出餐单须重核：确认新地址后带 expected_addresses 重试
+    if (e.status === 409 && e.message.includes('须重核')) {
+      const item = board.my_serving.find((i) => i.id === ids[0])
+      const cur = item?.current_address
+      if (!cur) { window.$toast(e.message, 'err'); return }
+      if (!confirm(`${e.message}\n\n确认已现场核对新地址 ${cur} 并送达？`)) return
+      try {
+        const r = await api.post('/runner/serve',
+          { item_ids: ids, expected_addresses: { [ids[0]]: cur } }, uuidKey())
+        window.$toast(`已按新地址 ${cur} 送达 ${r.served.length} 份`)
+        load()
+      } catch (e2) { window.$toast(e2.message, 'err') }
+      return
+    }
+    window.$toast(e.message, 'err')
+  }
 }
 
 onMounted(() => { load(); timer = setInterval(load, 2500) })
 onUnmounted(() => clearInterval(timer))
 </script>
+
+<style scoped>
+.addr-warn {
+  margin-top: 8px; padding: 6px 10px; border-radius: 8px;
+  background: var(--red-soft); color: var(--red); font-size: 12px; font-weight: 600;
+}
+</style>

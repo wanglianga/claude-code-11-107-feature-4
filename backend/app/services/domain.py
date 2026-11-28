@@ -92,21 +92,31 @@ def available(dish: Dish) -> int:
 
 # ---------------- 顾客侧 ----------------
 
-def create_session(db, physical_table_no: str, ts: int) -> DiningSession:
-    total = db.query(DiningSession).count()
-    code = f"T-{1001 + total}"
-    session = DiningSession(
-        code=code,
-        physical_table_no=physical_table_no,
-        status="active",
-        next_line_no=1,
-        created_at=ts,
+def create_session(db, physical_table_no: str, ts: int, party_size: int = 1) -> DiningSession:
+    from . import seating  # 延迟 import 避免循环
+
+    table = seating.find_table(db, physical_table_no)
+    if table is not None:
+        # 布局内的桌：必须空闲才能开桌，开桌即绑定唯一位置
+        t = db.scalar(
+            select(seating.DiningTable).where(seating.DiningTable.id == table.id).with_for_update()
+        )
+        if t.status != seating.T_FREE or t.combo_id is not None:
+            raise DomainError(409, f"桌 {t.code} 当前状态 {t.status}，不能开桌")
+        if party_size > t.seats:
+            raise DomainError(422, f"{party_size} 人坐不下 {t.code}（{t.seats} 座），不能开桌")
+        session = seating.open_session_at(
+            db, table=t, combo=None, physical_no=physical_table_no,
+            party_size=party_size, ts=ts, actor="customer",
+        )
+        t.status = seating.T_OCCUPIED
+        t.current_session_id = session.id
+        return session
+    # 布局外物理桌号：仅记录（兼容未纳入平面图的散座）
+    return seating.open_session_at(
+        db, table=None, combo=None, physical_no=physical_table_no,
+        party_size=party_size, ts=ts, actor="customer",
     )
-    db.add(session)
-    db.flush()
-    log_event(db, ts, "session.created", "customer", session.id,
-              {"code": code, "physical_table_no": physical_table_no})
-    return session
 
 
 def validate_spec(dish: Dish, spec: dict) -> str:
@@ -429,6 +439,8 @@ def sweep_timeouts(db, ts: int) -> list[int]:
 # ---------------- 传菜侧 ----------------
 
 def handover(db, item_ids: list[int], staff: Staff, ts: int) -> dict:
+    from . import seating
+
     if staff.role != "runner":
         raise DomainError(403, "仅传菜员可接手成品")
     taken, rejected = [], []
@@ -447,14 +459,21 @@ def handover(db, item_ids: list[int], staff: Staff, ts: int) -> dict:
         item.status = SERVING
         item.handed_by = staff.id
         item.handed_at = ts
+        # 出餐单地址快照：接手那一刻桌次的唯一当前位置
+        item.address_snapshot = seating.location_label(db, session)
         taken.append(item.code)
-        log_event(db, ts, "item.handed", staff.username, item.session_id, {"code": item.code})
+        log_event(db, ts, "item.handed", staff.username, item.session_id,
+                  {"code": item.code, "address": item.address_snapshot})
     return {"taken": taken, "rejected": rejected}
 
 
-def serve(db, item_ids: list[int], staff: Staff, ts: int) -> dict:
+def serve(db, item_ids: list[int], staff: Staff, ts: int,
+          expected_addresses: dict | None = None) -> dict:
+    from . import seating
+
     if staff.role != "runner":
         raise DomainError(403, "仅传菜员可确认到桌")
+    expected_addresses = expected_addresses or {}
     served, rejected = [], []
     for item_id in item_ids:
         item = _lock_item(db, item_id)
@@ -466,11 +485,27 @@ def serve(db, item_ids: list[int], staff: Staff, ts: int) -> dict:
         if item.handed_by != staff.id:
             other = db.get(Staff, item.handed_by)
             raise DomainError(403, f"{item.code} 由 {other.name} 接手，只有接手人可确认送达")
+        session = db.get(DiningSession, item.session_id)
+        current = seating.location_label(db, session)
+        if item.address_snapshot and item.address_snapshot != current:
+            # 桌次已移桌：旧地址出餐单须重核为确认后的当前位置
+            expected = expected_addresses.get(item.id) or expected_addresses.get(str(item.id))
+            if expected != current:
+                raise DomainError(
+                    409,
+                    f"{item.code} 出餐单地址为旧位置 {item.address_snapshot}，"
+                    f"桌次当前在 {current}，须重核新地址后送达",
+                )
+            item.address_snapshot = current
+            log_event(db, ts, "item.address_rechecked", staff.username, item.session_id,
+                      {"code": item.code, "address": current})
         item.status = SERVED
         item.served_by = staff.id
         item.served_at = ts
+        item.served_address = current
         served.append(item.code)
-        log_event(db, ts, "item.served", staff.username, item.session_id, {"code": item.code})
+        log_event(db, ts, "item.served", staff.username, item.session_id,
+                  {"code": item.code, "address": current})
     round_ids = set()
     for iid in item_ids:
         round_ids.add(db.get(WorkItem, iid).round_id)
@@ -535,6 +570,8 @@ def _maybe_end_round(db, round_id: int, ts: int):
 
 
 def end_session(db, session_id: int, ts: int) -> DiningSession:
+    from . import seating
+
     session = db.get(DiningSession, session_id)
     if session is None:
         raise DomainError(404, "桌次不存在")
@@ -545,5 +582,7 @@ def end_session(db, session_id: int, ts: int) -> DiningSession:
         raise DomainError(409, "仍有轮次未结束（存在未送达或未确认处置的菜），不能结账关桌")
     session.status = "ended"
     session.ended_at = ts
+    # 退桌：位置进入待清理区，组合成员全部恢复后才拆组合
+    seating.release_session_table(db, session, ts)
     log_event(db, ts, "session.ended", "manager", session.id, {"code": session.code})
     return session

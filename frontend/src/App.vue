@@ -3,6 +3,7 @@
     <nav class="topbar">
       <span class="brand">🍜 堂食协作平台</span>
       <router-link to="/customer">顾客确认页</router-link>
+      <router-link to="/host">领位台</router-link>
       <router-link to="/kitchen">厨房屏</router-link>
       <router-link to="/runner">传菜屏</router-link>
       <router-link to="/manager">管理台（模拟器）</router-link>
@@ -44,6 +45,7 @@ function fmt(sec) {
 function roleText(staff) {
   if (staff.role === 'chef') return `厨师·${staff.station}工位`
   if (staff.role === 'runner') return '传菜员'
+  if (staff.role === 'host') return '领位员'
   return '值班经理'
 }
 function logout() {

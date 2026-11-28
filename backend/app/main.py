@@ -13,20 +13,26 @@ from .models import (
     DiningSession,
     OrderLine,
     OrderRound,
+    SeatRequest,
     WorkItem,
 )
 from .schemas import (
     AdvanceIn,
+    CancelPlanIn,
     ConfirmIn,
+    ConsentIn,
     DisposalConfirmIn,
     ItemIdsIn,
     LoginIn,
     ModifyLineIn,
+    ProposePlanIn,
+    SeatRequestIn,
+    ServeIn,
     SessionIn,
 )
 from .security import current_staff, issue_token
 from .seed import seed
-from .services import domain
+from .services import domain, seating
 from .services.domain import DomainError, idem_get, idem_put
 
 app = FastAPI(
@@ -93,11 +99,13 @@ def clock(db=Depends(get_db)):
 @app.post("/api/clock/advance", tags=["clock"])
 def clock_advance(body: AdvanceIn, db=Depends(get_db)):
     ts = advance(db, body.seconds)
-    # 推进后处理超时转处置，并自动把到时的制作中菜品做好
+    # 推进后处理超时转处置，并自动把到时的制作中菜品做好、拼桌准备到点的方案转可入座
     made = domain.auto_complete_due(db, ts)
     disposed = domain.sweep_timeouts(db, ts)
+    seat_ready = seating.sweep_seat_plans(db, ts)
     db.commit()
-    return {"now": ts, "auto_ready": made["ready"], "timeout_disposal_item_ids": disposed}
+    return {"now": ts, "auto_ready": made["ready"],
+            "timeout_disposal_item_ids": disposed, "seat_ready_plan_ids": seat_ready}
 
 
 # ---------------- 菜单 ----------------
@@ -112,7 +120,10 @@ def list_dishes(db=Depends(get_db)):
 
 @app.post("/api/sessions", tags=["customer"])
 def create_session(body: SessionIn, db=Depends(get_db)):
-    s = domain.create_session(db, body.physical_table_no, get_now(db))
+    try:
+        s = domain.create_session(db, body.physical_table_no, get_now(db), body.party_size)
+    except DomainError as e:
+        raise HTTPException(e.status_code, e.detail)
     db.commit()
     return serializers.session_out(db, s, get_now(db))
 
@@ -304,7 +315,7 @@ def runner_handover(
 
 @app.post("/api/runner/serve", tags=["runner"])
 def runner_serve(
-    body: ItemIdsIn,
+    body: ServeIn,
     staff=Depends(current_staff),
     db=Depends(get_db),
     idempotency_key: str | None = Header(default=None),
@@ -313,7 +324,8 @@ def runner_serve(
     if cached:
         return cached[1]
     try:
-        out = domain.serve(db, body.item_ids, staff, get_now(db))
+        out = domain.serve(db, body.item_ids, staff, get_now(db),
+                           expected_addresses=body.expected_addresses)
     except DomainError as e:
         raise HTTPException(e.status_code, e.detail)
     idem_put(db, idempotency_key, _scope(staff), 200, out, get_now(db))
@@ -387,3 +399,168 @@ def close_session(session_id: int, staff=Depends(current_staff), db=Depends(get_
 @app.get("/api/health", tags=["ops"])
 def health():
     return {"status": "ok"}
+
+
+# ---------------- 领位（布局 / 申请 / 方案 / 入座交接） ----------------
+
+
+def _require_host(staff):
+    if staff.role not in ("host", "manager"):
+        raise HTTPException(403, "仅领位员可操作领位台")
+
+
+@app.get("/api/seat/layout", tags=["seating"])
+def seat_layout(staff=Depends(current_staff), db=Depends(get_db)):
+    if staff.role not in ("host", "manager"):
+        raise HTTPException(403, "仅领位员/经理可查看布局")
+    return seating.layout_board(db, get_now(db))
+
+
+@app.post("/api/seat/requests", tags=["seating"])
+def seat_request_create(
+    body: SeatRequestIn, staff=Depends(current_staff), db=Depends(get_db)
+):
+    _require_host(staff)
+    req = seating.create_request(db, body.model_dump(), get_now(db), actor=staff.username)
+    db.commit()
+    return serializers.request_out(db, req)
+
+
+@app.get("/api/seat/requests", tags=["seating"])
+def seat_request_list(staff=Depends(current_staff), db=Depends(get_db)):
+    if staff.role not in ("host", "manager"):
+        raise HTTPException(403, "仅领位员/经理可查看申请")
+    rows = db.scalars(select(SeatRequest).order_by(SeatRequest.id.desc())).all()
+    return [serializers.request_out(db, r) for r in rows]
+
+
+@app.post("/api/seat/requests/{request_id}/cancel", tags=["seating"])
+def seat_request_cancel(request_id: int, staff=Depends(current_staff), db=Depends(get_db)):
+    _require_host(staff)
+    try:
+        req = seating.cancel_request(db, request_id, get_now(db), actor=staff.username)
+    except DomainError as e:
+        raise HTTPException(e.status_code, e.detail)
+    db.commit()
+    return serializers.request_out(db, req)
+
+
+@app.post("/api/seat/requests/{request_id}/plans", tags=["seating"])
+def seat_plan_propose(
+    request_id: int,
+    body: ProposePlanIn,
+    staff=Depends(current_staff),
+    db=Depends(get_db),
+):
+    _require_host(staff)
+    try:
+        plan = seating.propose_plan(db, request_id, body.model_dump(), get_now(db),
+                                    actor=staff.username)
+    except DomainError as e:
+        raise HTTPException(e.status_code, e.detail)
+    db.commit()
+    return serializers.plan_out(db, plan)
+
+
+def _plan_action(plan_id: int, staff, db, fn, idempotency_key=None):
+    _require_host(staff)
+    scope = _scope(staff)
+    cached = idem_get(db, idempotency_key, scope)
+    if cached:
+        return cached[1]
+    try:
+        plan = fn()
+    except DomainError as e:
+        raise HTTPException(e.status_code, e.detail)
+    out = serializers.plan_out(db, plan)
+    idem_put(db, idempotency_key, scope, 200, out, get_now(db))
+    db.commit()
+    return out
+
+
+@app.post("/api/seat/plans/{plan_id}/approve", tags=["seating"])
+def seat_plan_approve(plan_id: int, staff=Depends(current_staff), db=Depends(get_db),
+                      idempotency_key: str | None = Header(default=None)):
+    return _plan_action(plan_id, staff, db,
+                        lambda: seating.approve_plan(db, plan_id, get_now(db),
+                                                     actor=staff.username),
+                        idempotency_key)
+
+
+@app.post("/api/seat/plans/{plan_id}/consent", tags=["seating"])
+def seat_plan_consent(plan_id: int, body: ConsentIn, staff=Depends(current_staff),
+                      db=Depends(get_db),
+                      idempotency_key: str | None = Header(default=None)):
+    return _plan_action(plan_id, staff, db,
+                        lambda: seating.record_consent(db, plan_id, body.agreed,
+                                                       get_now(db), actor=staff.username),
+                        idempotency_key)
+
+
+@app.post("/api/seat/plans/{plan_id}/start-move", tags=["seating"])
+def seat_plan_start_move(plan_id: int, staff=Depends(current_staff), db=Depends(get_db),
+                         idempotency_key: str | None = Header(default=None)):
+    return _plan_action(plan_id, staff, db,
+                        lambda: seating.start_move(db, plan_id, get_now(db),
+                                                   actor=staff.username),
+                        idempotency_key)
+
+
+@app.post("/api/seat/plans/{plan_id}/arrive", tags=["seating"])
+def seat_plan_arrive(plan_id: int, staff=Depends(current_staff), db=Depends(get_db),
+                     idempotency_key: str | None = Header(default=None)):
+    return _plan_action(plan_id, staff, db,
+                        lambda: seating.arrive(db, plan_id, get_now(db),
+                                               actor=staff.username),
+                        idempotency_key)
+
+
+@app.post("/api/seat/plans/{plan_id}/cancel", tags=["seating"])
+def seat_plan_cancel(plan_id: int, body: CancelPlanIn, staff=Depends(current_staff),
+                     db=Depends(get_db),
+                     idempotency_key: str | None = Header(default=None)):
+    return _plan_action(plan_id, staff, db,
+                        lambda: seating.cancel_plan(db, plan_id, body.reason,
+                                                    get_now(db), actor=staff.username),
+                        idempotency_key)
+
+
+@app.post("/api/seat/plans/{plan_id}/seat", tags=["seating"])
+def seat_plan_seat(plan_id: int, staff=Depends(current_staff), db=Depends(get_db),
+                   idempotency_key: str | None = Header(default=None)):
+    """入座交接：创建桌次并绑定位置。重复回执幂等，不新建桌次。"""
+    _require_host(staff)
+    scope = _scope(staff)
+    cached = idem_get(db, idempotency_key, scope)
+    if cached:
+        return cached[1]
+    try:
+        plan, sess, duplicated = seating.seat(db, plan_id, get_now(db), actor=staff.username)
+    except DomainError as e:
+        raise HTTPException(e.status_code, e.detail)
+    out = {
+        "plan": serializers.plan_out(db, plan),
+        "session": serializers.session_out(db, sess, get_now(db)),
+        "duplicated": duplicated,
+    }
+    idem_put(db, idempotency_key, scope, 200, out, get_now(db))
+    db.commit()
+    return out
+
+
+@app.post("/api/seat/tables/{table_id}/clean-done", tags=["seating"])
+def seat_table_clean_done(table_id: int, staff=Depends(current_staff), db=Depends(get_db),
+                          idempotency_key: str | None = Header(default=None)):
+    _require_host(staff)
+    scope = _scope(staff)
+    cached = idem_get(db, idempotency_key, scope)
+    if cached:
+        return cached[1]
+    try:
+        t = seating.clean_done(db, table_id, get_now(db), actor=staff.username)
+    except DomainError as e:
+        raise HTTPException(e.status_code, e.detail)
+    out = {"table": t.code, "status": t.status}
+    idem_put(db, idempotency_key, scope, 200, out, get_now(db))
+    db.commit()
+    return out

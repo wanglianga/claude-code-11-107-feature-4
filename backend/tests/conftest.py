@@ -17,6 +17,14 @@ TABLES = [
     "work_items",
     "order_lines",
     "order_rounds",
+    "session_locations",
+    "seat_plans",
+    "seat_requests",
+    "combo_members",
+    "table_combos",
+    "table_adjacencies",
+    "dining_tables",
+    "layout_config",
     "dining_sessions",
     "menu_dishes",
     "staff",
@@ -67,6 +75,7 @@ def tokens(client):
         "runner_a": login("runner_a"),
         "runner_b": login("runner_b"),
         "manager": login("manager"),
+        "host": login("host"),
     }
 
 
@@ -77,8 +86,8 @@ def h(token, key=None):
     return headers
 
 
-def make_session(client, table_no="A1"):
-    r = client.post("/api/sessions", json={"physical_table_no": table_no})
+def make_session(client, table_no="A1", party_size=1):
+    r = client.post("/api/sessions", json={"physical_table_no": table_no, "party_size": party_size})
     assert r.status_code == 200, r.text
     return r.json()
 
@@ -99,5 +108,45 @@ def dish(client, code):
 
 def advance(client, seconds):
     r = client.post("/api/clock/advance", json={"seconds": seconds})
+    assert r.status_code == 200, r.text
+    return r.json()
+
+
+# ---------------- 领位 helper ----------------
+
+
+def make_request(client, host_token, party_size=4, max_wait=600, splittable=False):
+    r = client.post(
+        "/api/seat/requests",
+        json={
+            "party_size": party_size,
+            "splittable": splittable,
+            "max_wait_seconds": max_wait,
+            "note": "测试申请",
+        },
+        headers=h(host_token),
+    )
+    assert r.status_code == 200, r.text
+    return r.json()
+
+
+def layout(client, token):
+    r = client.get("/api/seat/layout", headers=h(token))
+    assert r.status_code == 200, r.text
+    return r.json()
+
+
+def table_of(layout_data, code):
+    return next(t for t in layout_data["tables"] if t["code"] == code)
+
+
+def propose(client, host_token, request_id, payload):
+    r = client.post(f"/api/seat/requests/{request_id}/plans", json=payload, headers=h(host_token))
+    assert r.status_code == 200, r.text
+    return r.json()
+
+
+def act(client, host_token, plan_id, action, key=None):
+    r = client.post(f"/api/seat/plans/{plan_id}/{action}", headers=h(host_token, key))
     assert r.status_code == 200, r.text
     return r.json()

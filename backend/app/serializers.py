@@ -3,15 +3,20 @@ import json
 from sqlalchemy import select
 
 from .models import (
+    DiningSession,
     Dish,
     DisposalTask,
-    DiningSession,
     OrderLine,
     OrderRound,
+    SeatPlan,
+    SeatRequest,
+    SessionLocation,
     Staff,
+    TableCombo,
     WorkItem,
 )
 from .services.domain import ACTIVE_ITEM_STATES, available
+from .services.seating import location_label
 
 
 def staff_out(s: Staff) -> dict:
@@ -46,6 +51,8 @@ def item_out(db, i: WorkItem) -> dict:
     started_by = db.get(Staff, i.started_by) if i.started_by else None
     handed_by = db.get(Staff, i.handed_by) if i.handed_by else None
     served_by = db.get(Staff, i.served_by) if i.served_by else None
+    session = db.get(DiningSession, i.session_id)
+    current_address = location_label(db, session) if session else None
     return {
         "id": i.id,
         "code": i.code,
@@ -69,6 +76,13 @@ def item_out(db, i: WorkItem) -> dict:
         "started_by": started_by.name if started_by else None,
         "handed_by": handed_by.name if handed_by else None,
         "served_by": served_by.name if served_by else None,
+        "address_snapshot": i.address_snapshot,
+        "served_address": i.served_address,
+        "current_address": current_address,
+        "address_changed": bool(
+            i.status == "serving" and i.address_snapshot
+            and current_address and i.address_snapshot != current_address
+        ),
     }
 
 
@@ -127,11 +141,21 @@ def session_out(db, s: DiningSession, now: int) -> dict:
         for i in items
         if i.status in ACTIVE_ITEM_STATES or i.status == "disposal"
     ]
+    locations = db.scalars(
+        select(SessionLocation)
+        .where(SessionLocation.session_id == s.id)
+        .order_by(SessionLocation.id)
+    ).all()
     return {
         "id": s.id,
         "code": s.code,
         "physical_table_no": s.physical_table_no,
         "status": s.status,
+        "party_size": s.party_size,
+        "current_location": location_label(db, s),
+        "location_history": [
+            {"label": l.label, "from_ts": l.from_ts, "to_ts": l.to_ts} for l in locations
+        ],
         "created_at": s.created_at,
         "ended_at": s.ended_at,
         "sim_now": now,
@@ -157,3 +181,62 @@ def disposal_out(db, t: DisposalTask) -> dict:
         "confirmed_by": confirmer.name if confirmer else None,
         "note": t.note,
     }
+
+
+# ---------------- 领位 ----------------
+
+
+def plan_out(db, p: SeatPlan) -> dict:
+    from .models import DiningTable
+
+    combo = db.get(TableCombo, p.combo_id) if p.combo_id else None
+    move_sess = db.get(DiningSession, p.move_session_id) if p.move_session_id else None
+
+    def tcode(tid):
+        return db.get(DiningTable, tid).code if tid else None
+
+    return {
+        "id": p.id,
+        "code": p.code,
+        "request_id": p.request_id,
+        "kind": p.kind,
+        "status": p.status,
+        "consent": p.consent,
+        "eta_seconds": p.eta_seconds,
+        "member_tables": p.member_table_codes.split(",") if p.member_table_codes else [],
+        "combo_code": combo.code if combo else None,
+        "target_table": tcode(p.target_table_id),
+        "move_from": tcode(p.move_from_table_id),
+        "move_to": tcode(p.move_to_table_id),
+        "move_session_code": move_sess.code if move_sess else None,
+        "prep_ready_at": p.prep_ready_at,
+        "move_started_at": p.move_started_at,
+        "arrived_at": p.arrived_at,
+        "created_at": p.created_at,
+        "seated_at": p.seated_at,
+        "cancelled_at": p.cancelled_at,
+        "cancel_reason": p.cancel_reason,
+    }
+
+
+def request_out(db, r: SeatRequest, with_plans: bool = True) -> dict:
+    sess = db.get(DiningSession, r.session_id) if r.session_id else None
+    out = {
+        "id": r.id,
+        "code": r.code,
+        "party_size": r.party_size,
+        "splittable": r.splittable,
+        "max_wait_seconds": r.max_wait_seconds,
+        "status": r.status,
+        "note": r.note,
+        "session_code": sess.code if sess else None,
+        "created_at": r.created_at,
+        "seated_at": r.seated_at,
+        "cancelled_at": r.cancelled_at,
+    }
+    if with_plans:
+        plans = db.scalars(
+            select(SeatPlan).where(SeatPlan.request_id == r.id).order_by(SeatPlan.id)
+        ).all()
+        out["plans"] = [plan_out(db, p) for p in plans]
+    return out
